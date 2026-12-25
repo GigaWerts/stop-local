@@ -2,21 +2,26 @@ package com.gigawerts.stoplocal.net
 
 import android.content.Context
 import android.util.Log
+import com.gigawerts.stoplocal.game.ALLOWED_DURATIONS
 import com.gigawerts.stoplocal.game.DEFAULT_PORT
 import com.gigawerts.stoplocal.game.DISCOVERY_PORT
 import com.gigawerts.stoplocal.game.Draft
 import com.gigawerts.stoplocal.game.LETTER_POOL
 import com.gigawerts.stoplocal.game.MAX_PLAYERS
+import com.gigawerts.stoplocal.game.MAX_TOTAL_ROUNDS
 import com.gigawerts.stoplocal.game.PROTOCOL_VERSION
 import com.gigawerts.stoplocal.game.Phase
 import com.gigawerts.stoplocal.game.Player
 import com.gigawerts.stoplocal.game.ROUND_DURATION_MS
+import com.gigawerts.stoplocal.game.RoomSettings
 import com.gigawerts.stoplocal.game.RoundEndReason
 import com.gigawerts.stoplocal.game.RoundInfo
 import com.gigawerts.stoplocal.game.RoundResult
 import com.gigawerts.stoplocal.game.Scoring
 import com.gigawerts.stoplocal.game.THEMES
 import com.gigawerts.stoplocal.game.THEME_COUNT
+import com.gigawerts.stoplocal.game.Veto
+import com.gigawerts.stoplocal.game.isVetoCandidate
 import com.gigawerts.stoplocal.game.sanitizeAnswer
 import com.gigawerts.stoplocal.game.sanitizePlayerName
 import org.json.JSONObject
@@ -44,9 +49,9 @@ import kotlin.random.Random
  * Hosts exactly one room at a time.
  *
  * A single engine thread owns all room state and processes host actions and client messages in
- * order, so drafts, submissions and the round timer never race each other. Socket readers only
- * parse lines and post work to that engine. Player ids are "host" for the local host and random
- * UUIDs for guests.
+ * order, so drafts, submissions, vetoes and the round timer never race each other. Socket readers
+ * only parse lines and post work to that engine. Player ids are "host" for the local host and
+ * random UUIDs for guests.
  */
 class RoomServer(
     context: Context,
@@ -55,8 +60,11 @@ class RoomServer(
     private val listener: Listener
 ) {
     interface Listener {
-        fun onLobby(players: List<Player>, roomCode: String)
+        fun onLobby(players: List<Player>, roomCode: String, settings: RoomSettings)
         fun onRoundStarted(info: RoundInfo)
+        fun onVetoStarted(result: RoundResult, pending: List<String>)
+        fun onVetoPendingChanged(pending: List<String>)
+        fun onVetoRejected(message: String)
         fun onRoundEnded(result: RoundResult)
         fun onFinal(ranking: List<Player>)
         fun onNotice(message: String)
@@ -103,6 +111,20 @@ class RoomServer(
     private var roundNumber = 0
     private var currentRound: RoundInfo? = null
     private var timer: ScheduledFuture<*>? = null
+
+    // Room settings (editable by the host while the room is in the lobby).
+    private var roundDurationMs: Long = ROUND_DURATION_MS
+    private var activeThemeIds: List<String> = THEMES.map { it.id }
+    private var totalRounds: Int = 0
+
+    // Veto phase snapshots and decisions.
+    private var vetoBase: RoundResult? = null
+    private var vetoParticipants: List<Player> = emptyList()
+    private var vetoAnswers: Map<String, List<String>> = emptyMap()
+    private var vetoSkipped: Map<String, List<Boolean>> = emptyMap()
+    private val vetoPending = mutableSetOf<String>()
+    private val vetoChoices = mutableMapOf<String, Veto?>()
+
     private val unusedLetters = mutableListOf<Char>()
     private var lastLetter: Char? = null
     private val random = Random(System.nanoTime())
@@ -132,10 +154,36 @@ class RoomServer(
 
     // ---- Public host actions (safe to call from any thread) ----
 
+    /** Changes round time, enabled themes and match length while the room is still in the lobby. */
+    fun updateSettings(durationMs: Long, themeIds: List<String>, totalRounds: Int) {
+        post {
+            if (phase != Phase.LOBBY) return@post
+            val validIds = THEMES.map { it.id }
+            val distinct = themeIds.distinct()
+            if (durationMs !in ALLOWED_DURATIONS || totalRounds !in 0..MAX_TOTAL_ROUNDS ||
+                distinct.isEmpty() || distinct.any { it !in validIds } || distinct.size != themeIds.size
+            ) {
+                listener.onNotice("Configuração inválida.")
+                return@post
+            }
+            val ordered = validIds.filter { it in distinct }
+            if (roundDurationMs == durationMs && activeThemeIds == ordered && this.totalRounds == totalRounds) {
+                return@post
+            }
+            roundDurationMs = durationMs
+            activeThemeIds = ordered
+            this.totalRounds = totalRounds
+            broadcastRoom()
+            updateAdvertisement()
+            listener.onLobby(players.toList(), roomCode, settingsSnapshot())
+        }
+    }
+
     fun updateHostDraft(answers: List<String>, skipped: List<Boolean>) {
         post {
             if (phase == Phase.PLAYING && HOST_ID !in submitted) {
-                drafts[HOST_ID] = makeDraft(answers, skipped)
+                val count = currentRound?.themes?.size ?: activeThemeIds.size
+                drafts[HOST_ID] = makeDraft(answers, skipped, count)
             }
         }
     }
@@ -143,16 +191,42 @@ class RoomServer(
     fun submitHostAnswers(answers: List<String>, skipped: List<Boolean>) {
         post {
             if (phase == Phase.PLAYING && HOST_ID !in submitted) {
-                drafts[HOST_ID] = makeDraft(answers, skipped)
+                val info = currentRound ?: return@post
+                val draft = makeDraft(answers, skipped, info.themes.size)
+                if (Scoring.selfDuplicateIndices(draft.answers, draft.skipped, info.letter).isNotEmpty()) {
+                    listener.onNotice("Você repetiu uma palavra em temas diferentes. Corrija antes de enviar.")
+                    return@post
+                }
+                drafts[HOST_ID] = draft
                 submitted.add(HOST_ID)
-                finishRound(RoundEndReason.STOP, HOST_ID)
+                endPlayingRound(RoundEndReason.STOP, HOST_ID)
             }
         }
     }
 
+    /** Host confirms its veto (or passes with both arguments null). */
+    fun hostConfirmVeto(targetPlayerId: String?, themeIndex: Int?) {
+        post {
+            if (phase == Phase.VETO) {
+                confirmVeto(HOST_ID, targetPlayerId, themeIndex, null)
+            }
+        }
+    }
+
+    /** Host closes the veto phase early; guests that did not confirm simply forfeit their veto. */
+    fun hostFinalizeVetoes() {
+        post { if (phase == Phase.VETO) finalizeVetoes() }
+    }
+
     /** Host action: starts the first round from the lobby or the next round from the results. */
     fun nextRound() {
-        post { if (phase == Phase.LOBBY || phase == Phase.RESULTS) startRound() }
+        post {
+            if ((phase == Phase.LOBBY || phase == Phase.RESULTS) &&
+                (totalRounds == 0 || roundNumber < totalRounds)
+            ) {
+                startRound()
+            }
+        }
     }
 
     fun endGame() {
@@ -178,10 +252,11 @@ class RoomServer(
                 submitted.clear()
                 unusedLetters.clear()
                 lastLetter = null
+                clearVetoState()
                 phase = Phase.LOBBY
                 broadcastRoom()
                 updateAdvertisement()
-                listener.onLobby(players.toList(), roomCode)
+                listener.onLobby(players.toList(), roomCode, settingsSnapshot())
             }
         }
     }
@@ -234,6 +309,177 @@ class RoomServer(
             playerCount = players.count { it.connected },
             port = DEFAULT_PORT
         )
+    }
+
+    private fun settingsSnapshot(): RoomSettings =
+        RoomSettings(durationMs = roundDurationMs, themeIds = activeThemeIds.toList(), totalRounds = totalRounds)
+
+    private fun startRound() {
+        if (phase != Phase.LOBBY && phase != Phase.RESULTS) return
+        if (totalRounds > 0 && roundNumber >= totalRounds) return
+        players.removeAll { !it.connected }
+        val themes = THEMES.filter { it.id in activeThemeIds }
+        if (themes.isEmpty()) return
+        roundNumber += 1
+        val letter = nextLetter()
+        val info = RoundInfo(roundNumber, letter.toString(), roundDurationMs, themes)
+        currentRound = info
+        drafts.clear()
+        submitted.clear()
+        clearVetoState()
+        players.forEach { drafts[it.id] = Draft(List(themes.size) { "" }, List(themes.size) { false }) }
+        phase = Phase.PLAYING
+        timer?.cancel(false)
+        timer = engine.schedule(
+            { if (!closed) endPlayingRound(RoundEndReason.TIME, null) },
+            info.durationMs,
+            TimeUnit.MILLISECONDS
+        )
+        broadcast(Protocol.roundStartedMessage(info))
+        updateAdvertisement()
+        listener.onRoundStarted(info)
+    }
+
+    private fun nextLetter(): Char {
+        if (unusedLetters.isEmpty()) {
+            val shuffled = LETTER_POOL.toList().shuffled(random).toMutableList()
+            if (shuffled.size > 1 && shuffled.last() == lastLetter) {
+                val lastIndex = shuffled.lastIndex
+                val first = shuffled[0]
+                shuffled[0] = shuffled[lastIndex]
+                shuffled[lastIndex] = first
+            }
+            unusedLetters.addAll(shuffled)
+        }
+        val letter = unusedLetters.removeAt(unusedLetters.lastIndex)
+        lastLetter = letter
+        return letter
+    }
+
+    // ---- Round end -> veto phase -> final scoring ----
+
+    private fun endPlayingRound(reason: RoundEndReason, stopperId: String?) {
+        if (phase != Phase.PLAYING) return
+        timer?.cancel(false)
+        timer = null
+        val info = currentRound ?: return
+        val count = info.themes.size
+        val participants = players.toList()
+        val answers = participants.associate { player ->
+            player.id to (drafts[player.id]?.answers ?: List(count) { "" })
+        }
+        val skipped = participants.associate { player ->
+            player.id to (drafts[player.id]?.skipped ?: List(count) { false })
+        }
+        val provisional = Scoring.scoreRound(
+            roundNumber = info.roundNumber,
+            letter = info.letter,
+            reason = reason,
+            stopperId = stopperId,
+            players = participants,
+            themes = info.themes,
+            answersByPlayer = answers,
+            skippedByPlayer = skipped
+        )
+        vetoBase = provisional
+        vetoParticipants = participants
+        vetoAnswers = answers
+        vetoSkipped = skipped
+        vetoPending.clear()
+        vetoPending.addAll(participants.filter { it.connected }.map { it.id })
+        vetoChoices.clear()
+        // Guests who dropped during the round still appear in this round's sheet, then leave the room.
+        players.removeAll { !it.isHost && !it.connected }
+        phase = Phase.VETO
+        val pending = vetoPending.toList()
+        broadcast(Protocol.vetoStartedMessage(provisional, pending))
+        updateAdvertisement()
+        listener.onVetoStarted(provisional, pending)
+    }
+
+    private fun confirmVeto(
+        playerId: String,
+        targetPlayerId: String?,
+        themeIndex: Int?,
+        connection: ClientConnection?
+    ) {
+        if (phase != Phase.VETO) return
+        val base = vetoBase ?: return
+        if (playerId !in vetoPending) return
+        var veto: Veto? = null
+        if (targetPlayerId != null || themeIndex != null) {
+            if (targetPlayerId == null || themeIndex == null || targetPlayerId == playerId) {
+                rejectVeto(connection, "Escolha de veto inválida.")
+                return
+            }
+            val entry = base.breakdown.getOrNull(themeIndex)
+                ?.entries
+                ?.firstOrNull { it.playerId == targetPlayerId }
+            if (entry == null || !entry.isVetoCandidate()) {
+                rejectVeto(connection, "Essa palavra não pode ser vetada.")
+                return
+            }
+            veto = Veto(byPlayerId = playerId, targetPlayerId = targetPlayerId, themeIndex = themeIndex)
+        }
+        vetoChoices[playerId] = veto
+        vetoPending.remove(playerId)
+        if (vetoPending.isEmpty()) {
+            finalizeVetoes()
+        } else {
+            val pending = vetoPending.toList()
+            broadcast(Protocol.vetoUpdateMessage(pending))
+            listener.onVetoPendingChanged(pending)
+        }
+    }
+
+    private fun rejectVeto(connection: ClientConnection?, message: String) {
+        if (connection != null) {
+            connection.send(Protocol.errorMessage(message, fatal = false))
+        } else {
+            listener.onVetoRejected(message)
+        }
+    }
+
+    private fun finalizeVetoes() {
+        if (phase != Phase.VETO) return
+        val base = vetoBase ?: return
+        val effective = vetoChoices.values.filterNotNull().filter { veto ->
+            veto.byPlayerId != veto.targetPlayerId &&
+                base.breakdown.getOrNull(veto.themeIndex)
+                    ?.entries
+                    ?.firstOrNull { it.playerId == veto.targetPlayerId }
+                    ?.isVetoCandidate() == true
+        }
+        val result = Scoring.scoreRound(
+            roundNumber = base.roundNumber,
+            letter = base.letter,
+            reason = base.reason,
+            stopperId = base.stopperId,
+            players = vetoParticipants,
+            themes = base.themes,
+            answersByPlayer = vetoAnswers,
+            skippedByPlayer = vetoSkipped,
+            vetoes = effective
+        )
+        val scoreById = result.scores.associateBy { it.playerId }
+        for (index in players.indices) {
+            val updated = scoreById[players[index].id] ?: continue
+            players[index] = players[index].copy(score = updated.totalScore)
+        }
+        clearVetoState()
+        phase = Phase.RESULTS
+        broadcast(Protocol.roundEndedMessage(result))
+        updateAdvertisement()
+        listener.onRoundEnded(result)
+    }
+
+    private fun clearVetoState() {
+        vetoBase = null
+        vetoParticipants = emptyList()
+        vetoAnswers = emptyMap()
+        vetoSkipped = emptyMap()
+        vetoPending.clear()
+        vetoChoices.clear()
     }
 
     // ---- TCP accept + connection readers ----
@@ -378,18 +624,47 @@ class RoomServer(
                 if (phase == Phase.PLAYING && playerId !in submitted &&
                     players.any { it.id == playerId && it.connected }
                 ) {
-                    drafts[playerId] = parseDraft(json)
+                    val count = currentRound?.themes?.size ?: THEME_COUNT
+                    drafts[playerId] = parseDraft(json, count)
                 }
             }
+
             Protocol.TYPE_SUBMIT -> {
                 if (phase == Phase.PLAYING && playerId !in submitted &&
                     players.any { it.id == playerId && it.connected }
                 ) {
-                    drafts[playerId] = parseDraft(json)
+                    val info = currentRound ?: return
+                    val draft = parseDraft(json, info.themes.size)
+                    drafts[playerId] = draft
+                    if (Scoring.selfDuplicateIndices(draft.answers, draft.skipped, info.letter).isNotEmpty()) {
+                        connection.send(
+                            Protocol.submitRejectedMessage(
+                                "Você repetiu uma palavra em temas diferentes desta rodada. Corrija antes de enviar."
+                            )
+                        )
+                        return
+                    }
                     submitted.add(playerId)
-                    finishRound(RoundEndReason.STOP, playerId)
+                    endPlayingRound(RoundEndReason.STOP, playerId)
                 }
             }
+
+            Protocol.TYPE_VETO -> {
+                if (phase == Phase.VETO) {
+                    val targetId = if (json.isNull("targetPlayerId")) {
+                        null
+                    } else {
+                        json.optString("targetPlayerId").takeIf { it.isNotBlank() }
+                    }
+                    val themeIndex = if (json.isNull("themeIndex")) {
+                        null
+                    } else {
+                        json.optInt("themeIndex", -1).takeIf { it >= 0 }
+                    }
+                    confirmVeto(playerId, targetId, themeIndex, connection)
+                }
+            }
+
             Protocol.TYPE_LEAVE -> {
                 connection.closeSocket()
                 detach(connection, leftByChoice = true)
@@ -458,7 +733,7 @@ class RoomServer(
         connection.send(Protocol.welcomeMessage(joinedId, roomCode))
         broadcastRoom()
         updateAdvertisement()
-        listener.onLobby(players.toList(), roomCode)
+        listener.onLobby(players.toList(), roomCode, settingsSnapshot())
     }
 
     private fun handleDisconnect(connection: ClientConnection) {
@@ -476,9 +751,10 @@ class RoomServer(
                 players.removeAll { it.id == playerId }
                 broadcastRoom()
                 updateAdvertisement()
-                listener.onLobby(players.toList(), roomCode)
+                listener.onLobby(players.toList(), roomCode, settingsSnapshot())
                 if (!leftByChoice) listener.onNotice("${player.name} saiu da sala.")
             }
+
             Phase.PLAYING -> {
                 val index = players.indexOfFirst { it.id == playerId }
                 if (index >= 0) players[index] = player.copy(connected = false)
@@ -487,103 +763,46 @@ class RoomServer(
                     else "${player.name} perdeu a conexão. As respostas atuais valem."
                 )
             }
+
+            Phase.VETO -> {
+                players.removeAll { it.id == playerId }
+                val wasPending = vetoPending.remove(playerId)
+                listener.onNotice("${player.name} saiu durante os vetos.")
+                if (vetoPending.isEmpty()) {
+                    finalizeVetoes()
+                } else if (wasPending) {
+                    val pending = vetoPending.toList()
+                    broadcast(Protocol.vetoUpdateMessage(pending))
+                    listener.onVetoPendingChanged(pending)
+                }
+            }
+
             Phase.RESULTS -> {
                 // The result snapshot already contains this player's answers and scores.
                 players.removeAll { it.id == playerId }
             }
+
             Phase.FINAL -> {
                 players.removeAll { it.id == playerId }
                 broadcastFinal()
             }
+
             else -> Unit
         }
     }
 
-    private fun parseDraft(json: JSONObject): Draft = makeDraft(
-        Protocol.parseAnswers(json),
-        Protocol.parseSkipped(json)
+    private fun parseDraft(json: JSONObject, count: Int): Draft = makeDraft(
+        Protocol.parseAnswers(json, count),
+        Protocol.parseSkipped(json, count),
+        count
     )
 
-    private fun makeDraft(answers: List<String>, skipped: List<Boolean>): Draft {
-        val safeSkipped = List(THEME_COUNT) { index -> skipped.getOrElse(index) { false } }
-        val safeAnswers = List(THEME_COUNT) { index ->
+    private fun makeDraft(answers: List<String>, skipped: List<Boolean>, count: Int): Draft {
+        val safeSkipped = List(count) { index -> skipped.getOrElse(index) { false } }
+        val safeAnswers = List(count) { index ->
             if (safeSkipped[index]) "" else sanitizeAnswer(answers.getOrElse(index) { "" })
         }
         return Draft(safeAnswers, safeSkipped)
-    }
-
-    // ---- Round lifecycle (engine thread) ----
-
-    private fun startRound() {
-        if (phase != Phase.LOBBY && phase != Phase.RESULTS) return
-        players.removeAll { !it.connected }
-        roundNumber += 1
-        val letter = nextLetter()
-        val info = RoundInfo(roundNumber, letter.toString(), ROUND_DURATION_MS, THEMES)
-        currentRound = info
-        drafts.clear()
-        submitted.clear()
-        players.forEach { drafts[it.id] = Draft() }
-        phase = Phase.PLAYING
-        timer?.cancel(false)
-        timer = engine.schedule(
-            { if (!closed) finishRound(RoundEndReason.TIME, null) },
-            ROUND_DURATION_MS,
-            TimeUnit.MILLISECONDS
-        )
-        broadcast(Protocol.roundStartedMessage(info))
-        updateAdvertisement()
-        listener.onRoundStarted(info)
-    }
-
-    private fun nextLetter(): Char {
-        if (unusedLetters.isEmpty()) {
-            val shuffled = LETTER_POOL.toList().shuffled(random).toMutableList()
-            if (shuffled.size > 1 && shuffled.last() == lastLetter) {
-                val lastIndex = shuffled.lastIndex
-                val first = shuffled[0]
-                shuffled[0] = shuffled[lastIndex]
-                shuffled[lastIndex] = first
-            }
-            unusedLetters.addAll(shuffled)
-        }
-        val letter = unusedLetters.removeAt(unusedLetters.lastIndex)
-        lastLetter = letter
-        return letter
-    }
-
-    private fun finishRound(reason: RoundEndReason, stopperId: String?) {
-        if (phase != Phase.PLAYING) return
-        timer?.cancel(false)
-        timer = null
-        val info = currentRound ?: return
-        val answers = players.associate { player ->
-            player.id to (drafts[player.id]?.answers ?: List(THEME_COUNT) { "" })
-        }
-        val skipped = players.associate { player ->
-            player.id to (drafts[player.id]?.skipped ?: List(THEME_COUNT) { false })
-        }
-        val result = Scoring.scoreRound(
-            roundNumber = info.roundNumber,
-            letter = info.letter,
-            reason = reason,
-            stopperId = stopperId,
-            players = players.toList(),
-            themes = info.themes,
-            answersByPlayer = answers,
-            skippedByPlayer = skipped
-        )
-        val scoreById = result.scores.associateBy { it.playerId }
-        for (index in players.indices) {
-            val updated = scoreById[players[index].id] ?: continue
-            players[index] = players[index].copy(score = updated.totalScore)
-        }
-        // Guests who dropped mid-round still appear in this round's result, then leave the room.
-        players.removeAll { !it.isHost && !it.connected }
-        phase = Phase.RESULTS
-        broadcast(Protocol.roundEndedMessage(result))
-        updateAdvertisement()
-        listener.onRoundEnded(result)
     }
 
     private fun finalRanking(): List<Player> =
@@ -599,7 +818,7 @@ class RoomServer(
     }
 
     private fun broadcastRoom() {
-        broadcast(Protocol.roomMessage(phase, roomCode, players.toList()))
+        broadcast(Protocol.roomMessage(phase, roomCode, players.toList(), settingsSnapshot()))
     }
 
     private fun broadcast(message: JSONObject) {

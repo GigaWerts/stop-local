@@ -9,9 +9,12 @@ import java.util.Locale
  * Rules:
  * - skipped themes score 0;
  * - blank, one-letter or off-letter answers are invalid and score 0;
- * - valid answers that appear once score 10;
- * - valid answers shared by two or more players score 5 each.
- * Accents and case are ignored for letter and duplicate checks (Água == agua for letter A).
+ * - a word used by the same player in two or more themes of the round is invalid in all of them (0);
+ * - an answer vetoed by an opponent after the round scores 0;
+ * - remaining valid answers that appear once score 10;
+ * - remaining valid answers shared by two or more players score 5 each.
+ * Accents, case and punctuation are ignored for letter, self-duplicate and opponent-duplicate checks
+ * (Água == agua for letter A).
  */
 object Scoring {
     const val POINTS_UNIQUE = 10
@@ -20,6 +23,13 @@ object Scoring {
     private val accents = Regex("\\p{M}+")
     private val spaces = Regex("\\s+")
     private val junk = Regex("[^\\p{L}\\p{N} ]+")
+
+    private data class PendingEntry(
+        val playerId: String,
+        val text: String,
+        val fixedStatus: AnswerStatus?,
+        val key: String?
+    )
 
     fun normalize(value: String): String {
         val decomposed = Normalizer.normalize(value.trim(), Normalizer.Form.NFD)
@@ -42,6 +52,27 @@ object Scoring {
     fun isValidForLetter(value: String, letter: String): Boolean =
         normalize(value).length >= 2 && matchesLetter(value, letter)
 
+    /**
+     * Indices of themes where this player wrote the same word (ignoring accents, case and
+     * punctuation) in more than one theme. Skipped and off-letter answers do not participate.
+     */
+    fun selfDuplicateIndices(
+        answers: List<String>,
+        skipped: List<Boolean>,
+        letter: String
+    ): Set<Int> {
+        val groups = LinkedHashMap<String, MutableList<Int>>()
+        for (index in answers.indices) {
+            if (skipped.getOrElse(index) { false }) continue
+            val text = sanitizeAnswer(answers[index])
+            if (!isValidForLetter(text, letter)) continue
+            val key = duplicateKey(text)
+            if (key.isEmpty()) continue
+            groups.getOrPut(key) { mutableListOf() }.add(index)
+        }
+        return groups.values.filter { it.size > 1 }.flatten().toSet()
+    }
+
     fun scoreRound(
         roundNumber: Int,
         letter: String,
@@ -50,7 +81,8 @@ object Scoring {
         players: List<Player>,
         themes: List<Theme>,
         answersByPlayer: Map<String, List<String>>,
-        skippedByPlayer: Map<String, List<Boolean>>
+        skippedByPlayer: Map<String, List<Boolean>>,
+        vetoes: List<Veto> = emptyList()
     ): RoundResult {
         val count = themes.size
         val drafts: Map<String, Draft> = players.associate { player ->
@@ -62,37 +94,52 @@ object Scoring {
             player.id to Draft(answers, skipped)
         }
 
+        val selfDuplicates: Map<String, Set<Int>> = players.associate { player ->
+            val draft = drafts.getValue(player.id)
+            player.id to selfDuplicateIndices(draft.answers, draft.skipped, letter)
+        }
+        val effectiveVetoes = vetoes.filter { it.byPlayerId != it.targetPlayerId }
+        val vetoedTargets: Set<Pair<String, Int>> = effectiveVetoes
+            .map { it.targetPlayerId to it.themeIndex }
+            .toSet()
+
         val pointsByPlayer = players.associate { it.id to 0 }.toMutableMap()
         val breakdown = mutableListOf<ThemeBreakdown>()
 
         for (themeIndex in 0 until count) {
-            // First pass: candidate keys for valid answers in this theme.
-            val keys = mutableMapOf<String, String>()
-            val validByPlayer = mutableMapOf<String, Boolean>()
-            for (player in players) {
+            val pending: List<PendingEntry> = players.map { player ->
                 val draft = drafts.getValue(player.id)
                 val skipped = draft.skipped[themeIndex]
                 val text = draft.answers[themeIndex]
-                val valid = !skipped && isValidForLetter(text, letter)
-                validByPlayer[player.id] = valid
-                if (valid) keys[player.id] = duplicateKey(text)
-            }
-            val keyCounts = keys.values.groupingBy { it }.eachCount()
-
-            val entries = players.map { player ->
-                val draft = drafts.getValue(player.id)
-                val skipped = draft.skipped[themeIndex]
-                val text = draft.answers[themeIndex]
-                val entry = when {
-                    skipped -> AnswerEntry(player.id, "", AnswerStatus.SKIPPED, 0)
-                    text.isBlank() -> AnswerEntry(player.id, "", AnswerStatus.BLANK, 0)
-                    validByPlayer[player.id] != true -> AnswerEntry(player.id, text, AnswerStatus.INVALID, 0)
-                    (keyCounts[keys[player.id]] ?: 0) > 1 ->
-                        AnswerEntry(player.id, text, AnswerStatus.DUPLICATE, POINTS_DUPLICATE)
-                    else -> AnswerEntry(player.id, text, AnswerStatus.UNIQUE, POINTS_UNIQUE)
+                when {
+                    skipped -> PendingEntry(player.id, "", AnswerStatus.SKIPPED, null)
+                    text.isBlank() -> PendingEntry(player.id, "", AnswerStatus.BLANK, null)
+                    !isValidForLetter(text, letter) ->
+                        PendingEntry(player.id, text, AnswerStatus.INVALID, null)
+                    themeIndex in selfDuplicates.getValue(player.id) ->
+                        PendingEntry(player.id, text, AnswerStatus.SELF_DUPLICATE, null)
+                    (player.id to themeIndex) in vetoedTargets ->
+                        PendingEntry(player.id, text, AnswerStatus.VETOED, null)
+                    else -> PendingEntry(player.id, text, null, duplicateKey(text))
                 }
-                pointsByPlayer[player.id] = (pointsByPlayer[player.id] ?: 0) + entry.points
-                entry
+            }
+            val keyCounts = pending.mapNotNull { it.key }.groupingBy { it }.eachCount()
+
+            val entries = pending.map { item ->
+                val status: AnswerStatus
+                val points: Int
+                if (item.fixedStatus != null) {
+                    status = item.fixedStatus
+                    points = 0
+                } else if ((keyCounts[item.key] ?: 0) > 1) {
+                    status = AnswerStatus.DUPLICATE
+                    points = POINTS_DUPLICATE
+                } else {
+                    status = AnswerStatus.UNIQUE
+                    points = POINTS_UNIQUE
+                }
+                pointsByPlayer[item.playerId] = (pointsByPlayer[item.playerId] ?: 0) + points
+                AnswerEntry(item.playerId, item.text, status, points)
             }
             breakdown.add(ThemeBreakdown(themeIndex, entries))
         }
@@ -121,7 +168,8 @@ object Scoring {
             stopperName = stopperName,
             themes = themes,
             breakdown = breakdown,
-            scores = scores
+            scores = scores,
+            vetoes = effectiveVetoes
         )
     }
 }

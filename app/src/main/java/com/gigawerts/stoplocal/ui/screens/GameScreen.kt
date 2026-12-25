@@ -157,7 +157,8 @@ fun GameScreen(
     val totalSeconds = ceil(remainingMs / 1000.0).toInt()
     val timeText = String.format(Locale.ROOT, "%02d:%02d", totalSeconds / 60, totalSeconds % 60)
     val timeFraction = if (state.durationMs > 0) (remainingMs.toFloat() / state.durationMs.toFloat()).coerceIn(0f, 1f) else 0f
-    val urgent = remainingMs <= 15_000L
+    val urgentThreshold = (state.durationMs / 5).coerceIn(5_000L, 15_000L)
+    val urgent = remainingMs <= urgentThreshold
     val imeVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
 
     DisposableEffect(Unit) {
@@ -188,7 +189,11 @@ fun GameScreen(
                     )
                     Spacer(Modifier.width(10.dp))
                     Pill(
-                        text = "RODADA ${state.roundNumber}",
+                        text = if (state.totalRounds > 0) {
+                            "RODADA ${state.roundNumber} DE ${state.totalRounds}"
+                        } else {
+                            "RODADA ${state.roundNumber}"
+                        },
                         background = Ink,
                         contentColor = Color.White,
                         fontSize = 11.sp
@@ -254,7 +259,11 @@ fun GameScreen(
                         )
                         Spacer(Modifier.height(2.dp))
                         Text(
-                            text = "Preencha os 10 temas ou pule. O primeiro a enviar para a rodada!",
+                            text = if (state.themeCount == 1) {
+                                "Preencha o tema ou pule. O primeiro a enviar para a rodada!"
+                            } else {
+                                "Preencha os ${state.themeCount} temas ou pule. O primeiro a enviar para a rodada!"
+                            },
                             color = InkSoft,
                             fontSize = 12.5.sp,
                             lineHeight = 17.sp
@@ -294,6 +303,7 @@ fun GameScreen(
                         letter = state.letter,
                         value = state.answers.getOrElse(index) { "" },
                         skipped = state.skipped.getOrElse(index) { false },
+                        isRepeated = state.selfDuplicateIndices.contains(index),
                         enabled = !state.submitted,
                         isLast = (index + 1 until state.themeCount).none { later ->
                             !state.skipped.getOrElse(later) { false }
@@ -408,6 +418,7 @@ fun GameScreen(
                     BigButton(
                         text = when {
                             state.canSubmit -> "Enviar respostas e parar!"
+                            state.pendingCount == 0 && state.hasSelfDuplicates -> "Corrija as palavras repetidas"
                             state.pendingCount == 1 -> "Falta 1 tema para enviar"
                             else -> "Faltam ${state.pendingCount} temas para enviar"
                         },
@@ -452,6 +463,7 @@ private fun ThemeInputCard(
     letter: String,
     value: String,
     skipped: Boolean,
+    isRepeated: Boolean,
     enabled: Boolean,
     isLast: Boolean,
     focusRequester: FocusRequester,
@@ -575,7 +587,15 @@ private fun ThemeInputCard(
                             }
                         }
                     )
-                    if (showLetterWarning) {
+                    if (!skipped && isRepeated) {
+                        Text(
+                            text = "Você já usou esta palavra em outro tema",
+                            color = CoralDark,
+                            fontSize = 10.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.padding(start = 4.dp, top = 3.dp)
+                        )
+                    } else if (showLetterWarning) {
                         Text(
                             text = "A palavra precisa começar com $letter",
                             color = CoralDark,

@@ -45,6 +45,7 @@ import com.gigawerts.stoplocal.ui.screens.HomeScreen
 import com.gigawerts.stoplocal.ui.screens.JoinScreen
 import com.gigawerts.stoplocal.ui.screens.LobbyScreen
 import com.gigawerts.stoplocal.ui.screens.ResultsScreen
+import com.gigawerts.stoplocal.ui.screens.VetoScreen
 import com.gigawerts.stoplocal.ui.theme.Coral
 import com.gigawerts.stoplocal.ui.theme.Ink
 import com.gigawerts.stoplocal.ui.theme.InkSoft
@@ -81,7 +82,7 @@ fun StopApp(controller: GameController) {
 
     // Keep the screen awake while inside a room so the host's Wi-Fi and server do not sleep.
     val keepScreenOn = state.phase == Phase.LOBBY || state.phase == Phase.PLAYING ||
-        state.phase == Phase.RESULTS || state.phase == Phase.FINAL
+        state.phase == Phase.VETO || state.phase == Phase.RESULTS || state.phase == Phase.FINAL
     DisposableEffect(keepScreenOn, activity) {
         if (keepScreenOn) {
             activity?.window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -95,7 +96,9 @@ fun StopApp(controller: GameController) {
 
     LaunchedEffect(state.phase) {
         if (state.phase == Phase.HOME) showLeaveDialog = false
-        if (state.phase == Phase.RESULTS || state.phase == Phase.FINAL || state.phase == Phase.LOBBY) {
+        if (state.phase == Phase.RESULTS || state.phase == Phase.FINAL ||
+            state.phase == Phase.LOBBY || state.phase == Phase.VETO
+        ) {
             focusManager.clearFocus()
             keyboard?.hide()
         }
@@ -108,7 +111,7 @@ fun StopApp(controller: GameController) {
     BackHandler(enabled = state.phase != Phase.HOME) {
         when (state.phase) {
             Phase.JOIN -> controller.leaveJoin()
-            Phase.LOBBY, Phase.PLAYING, Phase.RESULTS, Phase.FINAL -> showLeaveDialog = true
+            Phase.LOBBY, Phase.PLAYING, Phase.VETO, Phase.RESULTS, Phase.FINAL -> showLeaveDialog = true
             Phase.HOME -> Unit
         }
     }
@@ -135,6 +138,9 @@ fun StopApp(controller: GameController) {
             Phase.LOBBY -> LobbyScreen(
                 state = state,
                 onStartRound = controller::startRound,
+                onDurationChange = controller::setRoundDuration,
+                onToggleTheme = controller::toggleActiveTheme,
+                onTotalRoundsChange = controller::setTotalRounds,
                 onRequestLeave = { showLeaveDialog = true }
             )
 
@@ -143,6 +149,15 @@ fun StopApp(controller: GameController) {
                 onAnswerChange = controller::onAnswerChanged,
                 onToggleSkip = controller::toggleSkip,
                 onSubmit = controller::submitAnswers,
+                onRequestLeave = { showLeaveDialog = true }
+            )
+
+            Phase.VETO -> VetoScreen(
+                state = state,
+                onSelectVeto = controller::selectVeto,
+                onClearSelection = controller::clearVetoSelection,
+                onConfirmVeto = controller::confirmVeto,
+                onFinalizeVetoes = controller::finalizeVetoes,
                 onRequestLeave = { showLeaveDialog = true }
             )
 
@@ -250,6 +265,20 @@ private fun leaveDialogCopy(state: AppUiState): LeaveDialogCopy {
                 title = "Sair da partida?",
                 message = "As respostas que você já escreveu continuam valendo para esta rodada, mas você não verá o resultado. O anfitrião será avisado.",
                 confirm = "Sair da partida"
+            )
+        }
+
+        Phase.VETO -> if (isHost) {
+            LeaveDialogCopy(
+                title = "Fechar a sala?",
+                message = "Os vetos e o placar desta rodada serão perdidos, e os convidados serão desconectados.",
+                confirm = "Fechar sala"
+            )
+        } else {
+            LeaveDialogCopy(
+                title = "Sair da sala?",
+                message = "Seu veto não será enviado e você não verá o resultado desta rodada. O anfitrião será avisado.",
+                confirm = "Sair da sala"
             )
         }
 

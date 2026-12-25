@@ -5,6 +5,8 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
+import com.gigawerts.stoplocal.game.ALLOWED_DURATIONS
+import com.gigawerts.stoplocal.game.ALLOWED_TOTAL_ROUNDS
 import com.gigawerts.stoplocal.game.AppUiState
 import com.gigawerts.stoplocal.game.DEFAULT_PORT
 import com.gigawerts.stoplocal.game.DiscoveredRoom
@@ -14,10 +16,13 @@ import com.gigawerts.stoplocal.game.Phase
 import com.gigawerts.stoplocal.game.Player
 import com.gigawerts.stoplocal.game.ROUND_DURATION_MS
 import com.gigawerts.stoplocal.game.Role
+import com.gigawerts.stoplocal.game.RoomSettings
 import com.gigawerts.stoplocal.game.RoundInfo
 import com.gigawerts.stoplocal.game.RoundResult
 import com.gigawerts.stoplocal.game.THEMES
 import com.gigawerts.stoplocal.game.THEME_COUNT
+import com.gigawerts.stoplocal.game.VetoSelection
+import com.gigawerts.stoplocal.game.isVetoCandidate
 import com.gigawerts.stoplocal.game.sanitizePlayerName
 import com.gigawerts.stoplocal.net.LanUtils
 import com.gigawerts.stoplocal.net.Protocol
@@ -113,12 +118,38 @@ class GameController(context: Context) {
         val generation = ++serverGeneration
 
         val listener = object : RoomServer.Listener {
-            override fun onLobby(players: List<Player>, roomCode: String) {
-                onMain { if (generation == serverGeneration) handleLobby(players, roomCode) }
+            override fun onLobby(players: List<Player>, roomCode: String, settings: RoomSettings) {
+                onMain { if (generation == serverGeneration) handleLobby(players, roomCode, settings) }
             }
 
             override fun onRoundStarted(info: RoundInfo) {
                 onMain { if (generation == serverGeneration) handleRoundStarted(info) }
+            }
+
+            override fun onVetoStarted(result: RoundResult, pending: List<String>) {
+                onMain { if (generation == serverGeneration) handleVetoStarted(result, pending) }
+            }
+
+            override fun onVetoPendingChanged(pending: List<String>) {
+                onMain {
+                    if (generation == serverGeneration) {
+                        update { it.copy(vetoPendingIds = pending) }
+                    }
+                }
+            }
+
+            override fun onVetoRejected(message: String) {
+                onMain {
+                    if (generation == serverGeneration) {
+                        update { s ->
+                            s.copy(
+                                vetoConfirmed = false,
+                                vetoPendingIds = (s.vetoPendingIds + s.myId).distinct()
+                            )
+                        }
+                        notify(message)
+                    }
+                }
             }
 
             override fun onRoundEnded(result: RoundResult) {
@@ -163,14 +194,22 @@ class GameController(context: Context) {
                             port = DEFAULT_PORT,
                             hostAddresses = LanUtils.localIpv4Addresses(),
                             players = if (s.players.isEmpty()) listOf(hostPlayer) else s.players,
+                            configuredDurationMs = ROUND_DURATION_MS,
+                            activeThemeIds = THEMES.map { it.id },
+                            totalRounds = 0,
                             roundNumber = 0,
                             letter = "",
                             themes = THEMES,
+                            durationMs = ROUND_DURATION_MS,
                             answers = List(THEME_COUNT) { "" },
                             skipped = List(THEME_COUNT) { false },
                             submitted = false,
                             results = null,
-                            finalRanking = emptyList()
+                            finalRanking = emptyList(),
+                            vetoBase = null,
+                            vetoPendingIds = emptyList(),
+                            vetoConfirmed = false,
+                            vetoSelection = null
                         )
                     }
                     startIpRefresh()
@@ -191,24 +230,60 @@ class GameController(context: Context) {
         }
     }
 
-    private fun handleLobby(players: List<Player>, roomCode: String) {
+    private fun handleLobby(players: List<Player>, roomCode: String, settings: RoomSettings) {
         update { s ->
             if (s.phase == Phase.PLAYING) return@update s
             s.copy(
                 phase = Phase.LOBBY,
                 players = players,
                 roomCode = roomCode,
+                configuredDurationMs = settings.durationMs,
+                activeThemeIds = settings.themeIds,
+                totalRounds = settings.totalRounds,
                 roundNumber = 0,
                 letter = "",
                 themes = THEMES,
+                durationMs = settings.durationMs,
                 answers = List(THEME_COUNT) { "" },
                 skipped = List(THEME_COUNT) { false },
                 submitted = false,
                 results = null,
-                finalRanking = emptyList()
+                finalRanking = emptyList(),
+                vetoBase = null,
+                vetoPendingIds = emptyList(),
+                vetoConfirmed = false,
+                vetoSelection = null
             )
         }
         if (_state.value.role == Role.HOST) startIpRefresh()
+    }
+
+    // ---- Host settings ----
+
+    fun setRoundDuration(durationMs: Long) {
+        val s = _state.value
+        if (s.role != Role.HOST || s.phase != Phase.LOBBY || durationMs !in ALLOWED_DURATIONS) return
+        server?.updateSettings(durationMs, s.activeThemeIds, s.totalRounds)
+    }
+
+    fun toggleActiveTheme(themeId: String) {
+        val s = _state.value
+        if (s.role != Role.HOST || s.phase != Phase.LOBBY) return
+        if (THEMES.none { it.id == themeId }) return
+        val current = s.activeThemeIds.toSet()
+        val next = if (themeId in current) current - themeId else current + themeId
+        if (next.isEmpty()) {
+            notify("Mantenha pelo menos 1 tema ativo.")
+            return
+        }
+        val ordered = THEMES.map { it.id }.filter { it in next }
+        server?.updateSettings(s.configuredDurationMs, ordered, s.totalRounds)
+    }
+
+    fun setTotalRounds(totalRounds: Int) {
+        val s = _state.value
+        if (s.role != Role.HOST || s.phase != Phase.LOBBY || totalRounds !in ALLOWED_TOTAL_ROUNDS) return
+        server?.updateSettings(s.configuredDurationMs, s.activeThemeIds, totalRounds)
     }
 
     fun startRound() {
@@ -218,7 +293,9 @@ class GameController(context: Context) {
 
     fun nextRound() {
         val s = _state.value
-        if (s.role == Role.HOST && s.phase == Phase.RESULTS) server?.nextRound()
+        if (s.role == Role.HOST && s.phase == Phase.RESULTS && (s.totalRounds == 0 || s.roundNumber < s.totalRounds)) {
+            server?.nextRound()
+        }
     }
 
     fun endGame() {
@@ -261,7 +338,15 @@ class GameController(context: Context) {
             update { it.copy(homeError = "Digite seu nome antes de entrar em uma sala.") }
             return
         }
-        update { it.copy(phase = Phase.JOIN, connecting = false, joinError = null, joinRooms = emptyList(), joinScanning = true) }
+        update {
+            it.copy(
+                phase = Phase.JOIN,
+                connecting = false,
+                joinError = null,
+                joinRooms = emptyList(),
+                joinScanning = true
+            )
+        }
         startDiscovery()
     }
 
@@ -387,6 +472,7 @@ class GameController(context: Context) {
 
             Protocol.TYPE_ROOM -> {
                 val players = Protocol.parsePlayers(message.optJSONArray("players"))
+                val settings = Protocol.parseSettings(message)
                 val phaseName = message.optString("phase")
                 val code = message.optString("code")
                 update { state ->
@@ -399,18 +485,27 @@ class GameController(context: Context) {
                                     phase = Phase.LOBBY,
                                     players = players,
                                     roomCode = code.ifBlank { state.roomCode },
+                                    configuredDurationMs = settings.durationMs,
+                                    activeThemeIds = settings.themeIds,
+                                    totalRounds = settings.totalRounds,
                                     roundNumber = 0,
                                     letter = "",
                                     themes = THEMES,
+                                    durationMs = settings.durationMs,
                                     answers = List(THEME_COUNT) { "" },
                                     skipped = List(THEME_COUNT) { false },
                                     submitted = false,
                                     results = null,
-                                    finalRanking = emptyList()
+                                    finalRanking = emptyList(),
+                                    vetoBase = null,
+                                    vetoPendingIds = emptyList(),
+                                    vetoConfirmed = false,
+                                    vetoSelection = null
                                 )
                             }
                         }
-                        Phase.FINAL.name -> state.copy(players = players)
+
+                        Phase.FINAL.name -> state.copy(players = players, finalRanking = players)
                         else -> state.copy(players = players)
                     }
                 }
@@ -420,6 +515,18 @@ class GameController(context: Context) {
                 Protocol.parseRoundInfo(message)?.let { handleRoundStarted(it) }
             }
 
+            Protocol.TYPE_VETO_STARTED -> {
+                val base = Protocol.parseRoundResult(message)
+                if (base != null) {
+                    handleVetoStarted(base, Protocol.parseStringArray(message.optJSONArray("pending")))
+                }
+            }
+
+            Protocol.TYPE_VETO_UPDATE -> {
+                val pending = Protocol.parseStringArray(message.optJSONArray("pending"))
+                update { it.copy(vetoPendingIds = pending) }
+            }
+
             Protocol.TYPE_ROUND_ENDED -> {
                 Protocol.parseRoundResult(message)?.let { handleRoundEnded(it) }
             }
@@ -427,6 +534,12 @@ class GameController(context: Context) {
             Protocol.TYPE_FINAL -> {
                 val ranking = Protocol.parsePlayers(message.optJSONArray("ranking"))
                 if (ranking.isNotEmpty()) handleFinal(ranking)
+            }
+
+            Protocol.TYPE_SUBMIT_REJECTED -> {
+                val text = message.optString("message").ifBlank { "Sua submissão foi recusada. Revise as respostas." }
+                update { if (it.phase == Phase.PLAYING) it.copy(submitted = false) else it }
+                notify(text)
             }
 
             Protocol.TYPE_ERROR -> {
@@ -442,6 +555,14 @@ class GameController(context: Context) {
                     resetToHome()
                     notify(text)
                 } else {
+                    if (current.phase == Phase.VETO && current.vetoConfirmed) {
+                        update { s ->
+                            s.copy(
+                                vetoConfirmed = false,
+                                vetoPendingIds = (s.vetoPendingIds + s.myId).distinct()
+                            )
+                        }
+                    }
                     notify(text)
                 }
             }
@@ -494,7 +615,15 @@ class GameController(context: Context) {
         if (_state.value.phase != Phase.JOIN) return
         finishClient()
         stopDiscovery()
-        update { it.copy(phase = Phase.HOME, connecting = false, joinError = null, joinRooms = emptyList(), joinScanning = false) }
+        update {
+            it.copy(
+                phase = Phase.HOME,
+                connecting = false,
+                joinError = null,
+                joinRooms = emptyList(),
+                joinScanning = false
+            )
+        }
     }
 
     /** Leaves the current room (guest) or closes it for everyone (host). UI asks for confirmation first. */
@@ -509,6 +638,7 @@ class GameController(context: Context) {
                 resetToHome()
                 notify("Sala encerrada.")
             }
+
             Role.GUEST -> {
                 val wasPlaying = s.phase == Phase.PLAYING
                 clientGeneration += 1
@@ -518,6 +648,7 @@ class GameController(context: Context) {
                 resetToHome()
                 notify(if (wasPlaying) "Você saiu da partida." else "Você saiu da sala.")
             }
+
             Role.NONE -> resetToHome()
         }
     }
@@ -550,7 +681,29 @@ class GameController(context: Context) {
                 skipped = List(info.themes.size) { false },
                 submitted = false,
                 results = null,
-                finalRanking = emptyList()
+                finalRanking = emptyList(),
+                vetoBase = null,
+                vetoPendingIds = emptyList(),
+                vetoConfirmed = false,
+                vetoSelection = null
+            )
+        }
+    }
+
+    private fun handleVetoStarted(base: RoundResult, pending: List<String>) {
+        update { s ->
+            s.copy(
+                phase = Phase.VETO,
+                roundNumber = base.roundNumber,
+                letter = base.letter,
+                themes = base.themes,
+                durationMs = s.durationMs,
+                submitted = true,
+                results = null,
+                vetoBase = base,
+                vetoPendingIds = pending,
+                vetoConfirmed = false,
+                vetoSelection = null
             )
         }
     }
@@ -573,14 +726,28 @@ class GameController(context: Context) {
                         connected = true,
                         score = score.totalScore
                     )
-                }
+                },
+                vetoBase = null,
+                vetoPendingIds = emptyList(),
+                vetoConfirmed = false,
+                vetoSelection = null
             )
         }
     }
 
     private fun handleFinal(ranking: List<Player>) {
         if (ranking.isEmpty()) return
-        update { it.copy(phase = Phase.FINAL, finalRanking = ranking, players = ranking) }
+        update {
+            it.copy(
+                phase = Phase.FINAL,
+                finalRanking = ranking,
+                players = ranking,
+                vetoBase = null,
+                vetoPendingIds = emptyList(),
+                vetoConfirmed = false,
+                vetoSelection = null
+            )
+        }
     }
 
     // ---- Local player draft / submission ----
@@ -620,6 +787,51 @@ class GameController(context: Context) {
         } else {
             client?.sendSubmit(s.answers, s.skipped)
         }
+    }
+
+    // ---- Veto phase (shared by host and guest) ----
+
+    fun selectVeto(targetPlayerId: String, themeIndex: Int) {
+        val s = _state.value
+        if (s.phase != Phase.VETO || s.vetoConfirmed) return
+        if (targetPlayerId == s.myId) return
+        val base = s.vetoBase ?: return
+        val entry = base.breakdown.getOrNull(themeIndex)
+            ?.entries
+            ?.firstOrNull { it.playerId == targetPlayerId }
+            ?: return
+        if (!entry.isVetoCandidate()) return
+        val selection = VetoSelection(targetPlayerId, themeIndex)
+        update { it.copy(vetoSelection = if (it.vetoSelection == selection) null else selection) }
+    }
+
+    fun clearVetoSelection() {
+        val s = _state.value
+        if (s.phase == Phase.VETO && !s.vetoConfirmed) {
+            update { it.copy(vetoSelection = null) }
+        }
+    }
+
+    fun confirmVeto() {
+        val s = _state.value
+        if (s.phase != Phase.VETO || s.vetoConfirmed || s.myId !in s.vetoPendingIds) return
+        val selection = s.vetoSelection
+        update {
+            it.copy(
+                vetoConfirmed = true,
+                vetoPendingIds = it.vetoPendingIds.filter { id -> id != s.myId }
+            )
+        }
+        if (s.role == Role.HOST) {
+            server?.hostConfirmVeto(selection?.targetPlayerId, selection?.themeIndex)
+        } else {
+            client?.sendVeto(selection?.targetPlayerId, selection?.themeIndex)
+        }
+    }
+
+    fun finalizeVetoes() {
+        val s = _state.value
+        if (s.role == Role.HOST && s.phase == Phase.VETO) server?.hostFinalizeVetoes()
     }
 
     companion object {

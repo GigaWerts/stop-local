@@ -111,6 +111,11 @@ class RoomClient(
         enqueue(Protocol.submitMessage(answers, skipped))
     }
 
+    /** Confirms this guest's veto; both arguments null means "continue without vetoing". */
+    fun sendVeto(targetPlayerId: String?, themeIndex: Int?) {
+        enqueue(Protocol.vetoMessage(targetPlayerId, themeIndex))
+    }
+
     /** Queues LEAVE, flushes it on the writer thread, then closes without a disconnect callback. */
     fun sendLeaveAndClose() {
         enqueue(Protocol.leaveMessage(), closeAfter = true)

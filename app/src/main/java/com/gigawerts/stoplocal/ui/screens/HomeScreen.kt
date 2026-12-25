@@ -211,7 +211,7 @@ fun HomeScreen(
                     number = "1",
                     numberColor = Coral,
                     title = "Abra a sala",
-                    description = "Toque em Criar uma sala e mostre o código e o IP para os amigos."
+                    description = "Escolha tempo, temas e rodadas e mostre o código e o IP para os amigos."
                 )
                 Spacer(Modifier.height(11.dp))
                 StepRow(
@@ -224,8 +224,8 @@ fun HomeScreen(
                 StepRow(
                     number = "3",
                     numberColor = Purple,
-                    title = "Corrida de 10 temas",
-                    description = "Preencha ou pule cada tema com a letra sorteada e envie. O primeiro envio encerra a rodada para todos."
+                    title = "Corrida de temas",
+                    description = "Preencha ou pule cada tema com a letra sorteada. O primeiro envio encerra a rodada; depois, cada um pode vetar 1 palavra de um oponente."
                 )
             }
 

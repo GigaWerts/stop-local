@@ -39,6 +39,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -71,6 +72,15 @@ import com.gigawerts.stoplocal.ui.theme.YellowSoft
 import com.gigawerts.stoplocal.ui.theme.playerColor
 
 private val TimeUpPurple = Color(0xFF5B4BD6)
+private val VetoBadgeSoft = Color(0xFFEDE7FF)
+private val VetoBadgeText = Color(0xFF5B4BD6)
+
+private fun joinVetoers(names: List<String>): String = when (names.size) {
+    0 -> ""
+    1 -> names[0]
+    2 -> "${names[0]} e ${names[1]}"
+    else -> names.dropLast(1).joinToString(", ") + " e " + names.last()
+}
 
 @Composable
 fun ResultsScreen(
@@ -81,6 +91,7 @@ fun ResultsScreen(
 ) {
     val result = state.results ?: return
     val isHost = state.isHost
+    val lastRound = state.isLastRound
 
     ScreenBackground {
         Column(
@@ -124,7 +135,11 @@ fun ResultsScreen(
                 contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 8.dp, bottom = 16.dp)
             ) {
                 item {
-                    RoundHero(result = result, isHost = isHost, myId = state.myId)
+                    RoundHero(
+                        result = result,
+                        myId = state.myId,
+                        totalRounds = state.totalRounds
+                    )
                     Spacer(Modifier.height(14.dp))
                     ScoreboardCard(result = result, myId = state.myId)
                     Spacer(Modifier.height(20.dp))
@@ -146,7 +161,7 @@ fun ResultsScreen(
                     }
                     Spacer(Modifier.height(4.dp))
                     Text(
-                        text = "Única +10  •  repetida +5  •  inválida, em branco ou pulada +0",
+                        text = "Única +10  •  repetida +5  •  vetada, repetida na rodada, inválida ou pulada +0",
                         color = InkSoft,
                         fontSize = 11.5.sp,
                         lineHeight = 16.sp
@@ -165,7 +180,7 @@ fun ResultsScreen(
                 item {
                     Spacer(Modifier.height(4.dp))
                     Text(
-                        text = "Para valer, a resposta precisa começar com a letra ${result.letter} e ter 2 letras ou mais. Acentos e maiúsculas não fazem diferença. Respostas iguais entre jogadores valem 5 pontos para cada um.",
+                        text = "Para valer, a resposta precisa começar com a letra ${result.letter} e ter 2 letras ou mais. Acentos e maiúsculas não fazem diferença. Usar a mesma palavra em dois temas da rodada zera as duas; respostas iguais entre jogadores valem 5 pontos para cada um. Uma palavra vetada por um oponente vale 0 e o placar é recalculado.",
                         color = InkSoft,
                         fontSize = 11.5.sp,
                         lineHeight = 16.sp,
@@ -179,43 +194,65 @@ fun ResultsScreen(
 
             BottomActionBar {
                 if (isHost) {
-                    Text(
-                        text = "Próxima rodada: nova letra, mesmos jogadores e pontos mantidos.",
-                        color = InkSoft,
-                        fontSize = 11.5.sp,
-                        lineHeight = 16.sp,
-                        textAlign = TextAlign.Center,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    Spacer(Modifier.height(8.dp))
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(9.dp)
-                    ) {
-                        OutlinedButton(
-                            onClick = onEndGame,
-                            modifier = Modifier
-                                .weight(0.4f)
-                                .height(58.dp),
-                            shape = RoundedCornerShape(18.dp),
-                            border = BorderStroke(1.5.dp, Ink.copy(alpha = 0.16f)),
-                            colors = ButtonDefaults.outlinedButtonColors(contentColor = Ink),
-                            contentPadding = PaddingValues(horizontal = 8.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.EmojiEvents,
-                                contentDescription = null,
-                                modifier = Modifier.size(18.dp)
-                            )
-                            Spacer(Modifier.width(5.dp))
-                            Text(text = "Encerrar", fontSize = 15.sp, fontWeight = FontWeight.Bold, maxLines = 1)
-                        }
-                        BigButton(
-                            text = "Próxima rodada",
-                            onClick = onNextRound,
-                            modifier = Modifier.weight(0.6f),
-                            icon = Icons.Rounded.PlayArrow
+                    if (lastRound) {
+                        Text(
+                            text = "Última rodada concluída! Veja o pódio e o placar final da partida.",
+                            color = InkSoft,
+                            fontSize = 11.5.sp,
+                            lineHeight = 16.sp,
+                            textAlign = TextAlign.Center,
+                            modifier = Modifier.fillMaxWidth()
                         )
+                        Spacer(Modifier.height(8.dp))
+                        BigButton(
+                            text = "Ver ranking final",
+                            onClick = onEndGame,
+                            modifier = Modifier.fillMaxWidth(),
+                            icon = Icons.Rounded.EmojiEvents
+                        )
+                    } else {
+                        Text(
+                            text = if (state.totalRounds > 0) {
+                                "Rodada ${result.roundNumber} de ${state.totalRounds} concluída. A próxima mantém os pontos."
+                            } else {
+                                "Próxima rodada: nova letra, mesmos jogadores e pontos mantidos."
+                            },
+                            color = InkSoft,
+                            fontSize = 11.5.sp,
+                            lineHeight = 16.sp,
+                            textAlign = TextAlign.Center,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(9.dp)
+                        ) {
+                            OutlinedButton(
+                                onClick = onEndGame,
+                                modifier = Modifier
+                                    .weight(0.4f)
+                                    .height(58.dp),
+                                shape = RoundedCornerShape(18.dp),
+                                border = BorderStroke(1.5.dp, Ink.copy(alpha = 0.16f)),
+                                colors = ButtonDefaults.outlinedButtonColors(contentColor = Ink),
+                                contentPadding = PaddingValues(horizontal = 8.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.EmojiEvents,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(Modifier.width(5.dp))
+                                Text(text = "Encerrar", fontSize = 15.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                            }
+                            BigButton(
+                                text = "Próxima rodada",
+                                onClick = onNextRound,
+                                modifier = Modifier.weight(0.6f),
+                                icon = Icons.Rounded.PlayArrow
+                            )
+                        }
                     }
                 } else {
                     Surface(
@@ -242,7 +279,11 @@ fun ResultsScreen(
                                     fontWeight = FontWeight.Bold
                                 )
                                 Text(
-                                    text = "Ele escolhe a próxima rodada ou encerra o jogo.",
+                                    text = if (lastRound) {
+                                        "A última rodada acabou. Ele vai mostrar o ranking final."
+                                    } else {
+                                        "Ele escolhe a próxima rodada ou encerra o jogo."
+                                    },
                                     color = InkSoft,
                                     fontSize = 12.sp
                                 )
@@ -268,14 +309,14 @@ fun ResultsScreen(
 }
 
 @Composable
-private fun RoundHero(result: RoundResult, isHost: Boolean, myId: String) {
+private fun RoundHero(result: RoundResult, myId: String, totalRounds: Int) {
     val stop = result.reason == RoundEndReason.STOP
     val title = if (stop) "STOP!" else "TEMPO!"
     val subtitle = if (stop) {
-        when {
-            result.stopperId == myId && isHost -> "Você completou os 10 temas primeiro e parou a rodada!"
-            result.stopperId == myId -> "Você completou os 10 temas primeiro e parou a rodada!"
-            else -> "${result.stopperName ?: "Um jogador"} completou os 10 temas primeiro e parou a rodada."
+        if (result.stopperId == myId) {
+            "Você completou todos os temas primeiro e parou a rodada!"
+        } else {
+            "${result.stopperName ?: "Um jogador"} completou todos os temas primeiro e parou a rodada."
         }
     } else {
         "O tempo acabou. Valem as respostas já registradas e os temas pulados."
@@ -328,7 +369,11 @@ private fun RoundHero(result: RoundResult, isHost: Boolean, myId: String) {
         Spacer(Modifier.height(12.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             Pill(
-                text = "RODADA ${result.roundNumber}",
+                text = if (totalRounds > 0) {
+                    "RODADA ${result.roundNumber} DE $totalRounds"
+                } else {
+                    "RODADA ${result.roundNumber}"
+                },
                 background = Color.White.copy(alpha = 0.22f),
                 contentColor = Color.White,
                 fontSize = 10.5.sp
@@ -339,6 +384,14 @@ private fun RoundHero(result: RoundResult, isHost: Boolean, myId: String) {
                 contentColor = Color.White,
                 fontSize = 10.5.sp
             )
+            if (result.vetoes.isNotEmpty()) {
+                Pill(
+                    text = if (result.vetoes.size == 1) "1 VETO" else "${result.vetoes.size} VETOS",
+                    background = Color.White.copy(alpha = 0.22f),
+                    contentColor = Color.White,
+                    fontSize = 10.5.sp
+                )
+            }
         }
     }
 }
@@ -488,6 +541,10 @@ private fun ThemeReviewCard(
             val player = scoreById[entry.playerId]
             val name = player?.name ?: "Jogador"
             val colorIndex = player?.colorIndex ?: 0
+            val vetoers = result.vetoes
+                .filter { it.targetPlayerId == entry.playerId && it.themeIndex == breakdown.themeIndex }
+                .mapNotNull { veto -> scoreById[veto.byPlayerId]?.name }
+                .distinct()
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -517,7 +574,8 @@ private fun ThemeReviewCard(
                             else -> entry.text.ifBlank { "—" }
                         },
                         color = when (entry.status) {
-                            AnswerStatus.INVALID -> CoralDark
+                            AnswerStatus.INVALID, AnswerStatus.SELF_DUPLICATE -> CoralDark
+                            AnswerStatus.VETOED -> VetoBadgeText
                             AnswerStatus.BLANK, AnswerStatus.SKIPPED -> InkSoft
                             else -> Ink
                         },
@@ -526,6 +584,7 @@ private fun ThemeReviewCard(
                         } else {
                             FontStyle.Normal
                         },
+                        textDecoration = if (entry.status == AnswerStatus.VETOED) TextDecoration.LineThrough else null,
                         fontSize = 14.sp,
                         lineHeight = 18.sp,
                         fontWeight = if (entry.status == AnswerStatus.UNIQUE || entry.status == AnswerStatus.DUPLICATE) {
@@ -536,6 +595,27 @@ private fun ThemeReviewCard(
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis
                     )
+                    if (entry.status == AnswerStatus.VETOED && vetoers.isNotEmpty()) {
+                        Text(
+                            text = "Vetada por ${joinVetoers(vetoers)}",
+                            color = VetoBadgeText,
+                            fontSize = 10.sp,
+                            lineHeight = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    } else if (entry.status == AnswerStatus.SELF_DUPLICATE) {
+                        Text(
+                            text = "Mesma palavra usada em outro tema",
+                            color = CoralDark,
+                            fontSize = 10.sp,
+                            lineHeight = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
                 }
                 Spacer(Modifier.width(8.dp))
                 AnswerBadge(entry)
@@ -574,6 +654,16 @@ private fun AnswerBadge(entry: AnswerEntry) {
             background = Color(0xFFF0E8DB)
             foreground = InkSoft
             label = "pulada"
+        }
+        AnswerStatus.SELF_DUPLICATE -> {
+            background = CoralSoft
+            foreground = CoralDark
+            label = "repetiu 2x"
+        }
+        AnswerStatus.VETOED -> {
+            background = VetoBadgeSoft
+            foreground = VetoBadgeText
+            label = "vetada"
         }
     }
     Surface(shape = CircleShape, color = background) {

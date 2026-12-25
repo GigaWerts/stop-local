@@ -1,6 +1,6 @@
 package com.gigawerts.stoplocal.game
 
-const val PROTOCOL_VERSION = 1
+const val PROTOCOL_VERSION = 2
 const val DEFAULT_PORT = 8989
 const val DISCOVERY_PORT = 8988
 const val MAX_PLAYERS = 8
@@ -9,10 +9,17 @@ const val MAX_NAME_LENGTH = 16
 const val ROUND_DURATION_MS = 90_000L
 const val THEME_COUNT = 10
 
+/** Host-selectable round durations. */
+val ALLOWED_DURATIONS: List<Long> = listOf(30_000L, 45_000L, 60_000L, 90_000L, 120_000L, 180_000L)
+
+/** Host-selectable match lengths. 0 means unlimited rounds. */
+val ALLOWED_TOTAL_ROUNDS: List<Int> = listOf(0, 3, 5, 8)
+const val MAX_TOTAL_ROUNDS = 20
+
 /** Letters used for rounds. K, W and Y are left out because they are very hard in Portuguese. */
 const val LETTER_POOL = "ABCDEFGHIJLMNOPQRSTUVXZ"
 
-enum class Phase { HOME, JOIN, LOBBY, PLAYING, RESULTS, FINAL }
+enum class Phase { HOME, JOIN, LOBBY, PLAYING, VETO, RESULTS, FINAL }
 enum class Role { NONE, HOST, GUEST }
 
 data class Theme(
@@ -51,7 +58,17 @@ data class RoundInfo(
     val themes: List<Theme>
 )
 
-enum class AnswerStatus { UNIQUE, DUPLICATE, INVALID, BLANK, SKIPPED }
+enum class AnswerStatus {
+    UNIQUE,
+    DUPLICATE,
+    INVALID,
+    BLANK,
+    SKIPPED,
+    /** The same player used this word in another theme of the same round. */
+    SELF_DUPLICATE,
+    /** An opponent vetoed this answer after the round ended. */
+    VETOED
+}
 
 enum class RoundEndReason { STOP, TIME }
 
@@ -60,6 +77,29 @@ data class AnswerEntry(
     val text: String,
     val status: AnswerStatus,
     val points: Int
+)
+
+/** Only answers that would currently score points can be vetoed. */
+fun AnswerEntry.isVetoCandidate(): Boolean =
+    status == AnswerStatus.UNIQUE || status == AnswerStatus.DUPLICATE
+
+data class Veto(
+    val byPlayerId: String,
+    val targetPlayerId: String,
+    val themeIndex: Int
+)
+
+/** A host-configurable room setup; 0 total rounds means the host ends the match manually. */
+data class RoomSettings(
+    val durationMs: Long = ROUND_DURATION_MS,
+    val themeIds: List<String> = THEMES.map { it.id },
+    val totalRounds: Int = 0
+)
+
+/** A veto picked locally by this player, before it is confirmed. */
+data class VetoSelection(
+    val targetPlayerId: String,
+    val themeIndex: Int
 )
 
 data class ThemeBreakdown(
@@ -84,7 +124,8 @@ data class RoundResult(
     val stopperName: String?,
     val themes: List<Theme>,
     val breakdown: List<ThemeBreakdown>,
-    val scores: List<PlayerScore>
+    val scores: List<PlayerScore>,
+    val vetoes: List<Veto> = emptyList()
 )
 
 data class Draft(
